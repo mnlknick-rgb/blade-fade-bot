@@ -1,0 +1,14 @@
+services:
+  bot:
+    build: .
+    container_name: blade_bot_mvp
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - sqlite_data:/data
+
+volumes:
+  sqlite_data:

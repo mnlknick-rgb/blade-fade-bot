@@ -1,0 +1,12 @@
+.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.bak*
+*.pre_reminders
+*.before_rewrite
+app_backup/
+__pycache__/
+*.py[cod]
+.DS_Store
