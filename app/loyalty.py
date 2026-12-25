@@ -52,58 +52,64 @@ async def accrue_for_booking(
     config: LoyaltyConfig = DEFAULT_LOYALTY,
 ) -> dict[str, int | bool]:
     async with aiosqlite.connect(db_path) as db:
-        cur = await db.execute(
-            "SELECT user_id, status FROM bookings WHERE id = ?",
-            (booking_id,),
-        )
-        row = await cur.fetchone()
-        if not row:
-            return {"accrued": False, "points_added": 0, "completed_visits": 0, "next_is_discount": False}
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cur = await db.execute(
+                "SELECT user_id, status FROM bookings WHERE id = ?",
+                (booking_id,),
+            )
+            row = await cur.fetchone()
+            if not row:
+                await db.rollback()
+                return {
+                    "accrued": False,
+                    "points_added": 0,
+                    "completed_visits": 0,
+                    "next_is_discount": False,
+                }
 
-        user_id = int(row[0])
+            user_id = int(row[0])
+            points_added = max(0, (price * config.cashback_percent) // 100)
 
-        cur = await db.execute(
-            "SELECT 1 FROM loyalty_ledger WHERE booking_id = ?",
-            (booking_id,),
-        )
-        if await cur.fetchone():
-            profile = await get_loyalty_profile(db_path, user_id)
-            return {
-                "accrued": False,
-                "points_added": 0,
-                "completed_visits": profile["completed_visits"],
-                "next_is_discount": profile["next_is_discount"],
-            }
+            cur = await db.execute(
+                """
+                INSERT OR IGNORE INTO loyalty_ledger (booking_id, user_id, delta_points, reason)
+                VALUES (?, ?, ?, 'arrived_cashback')
+                """,
+                (booking_id, user_id, points_added),
+            )
+            if cur.rowcount == 0:
+                await db.rollback()
+                profile = await get_loyalty_profile(db_path, user_id, config)
+                return {
+                    "accrued": False,
+                    "points_added": 0,
+                    "completed_visits": profile["completed_visits"],
+                    "next_is_discount": profile["next_is_discount"],
+                }
 
-        points_added = max(0, (price * config.cashback_percent) // 100)
+            await db.execute(
+                """
+                INSERT INTO loyalty_profiles (user_id, points, completed_visits)
+                VALUES (?, ?, 1)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    points = points + excluded.points,
+                    completed_visits = completed_visits + 1
+                """,
+                (user_id, points_added),
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
 
-        await db.execute(
-            """
-            INSERT INTO loyalty_profiles (user_id, points, completed_visits)
-            VALUES (?, ?, 1)
-            ON CONFLICT(user_id) DO UPDATE SET
-                points = points + excluded.points,
-                completed_visits = completed_visits + 1
-            """,
-            (user_id, points_added),
-        )
-        await db.execute(
-            """
-            INSERT INTO loyalty_ledger (booking_id, user_id, delta_points, reason)
-            VALUES (?, ?, ?, 'arrived_cashback')
-            """,
-            (booking_id, user_id, points_added),
-        )
-        await db.commit()
-
-    profile = await get_loyalty_profile(db_path, user_id)
+    profile = await get_loyalty_profile(db_path, user_id, config)
     return {
         "accrued": True,
         "points_added": points_added,
         "completed_visits": profile["completed_visits"],
         "next_is_discount": profile["next_is_discount"],
     }
-
 
 async def get_loyalty_profile(
     db_path: str,
