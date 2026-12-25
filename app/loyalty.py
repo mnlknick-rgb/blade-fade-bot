@@ -184,6 +184,7 @@ async def redeem_for_booking(
     requested_points: int,
     max_pct: int = 30,
 ) -> dict:
+    import sqlite3
     import aiosqlite
     from datetime import datetime, timezone
 
@@ -192,30 +193,84 @@ async def redeem_for_booking(
     if points <= 0:
         return {"redeemed": False, "points": 0, "reason": "zero"}
 
+    idem_key = f"redeem:booking:{int(booking_id)}"
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    async with aiosqlite.connect(db_path) as db:
-        await db.execute("BEGIN IMMEDIATE")
-        cur = await db.execute(
-            "SELECT points FROM loyalty_profiles WHERE user_id = ?",
-            (user_id,),
-        )
-        row = await cur.fetchone()
-        balance = int(row[0]) if row else 0
-        points = min(points, balance)
-        if points <= 0:
-            await db.rollback()
-            return {"redeemed": False, "points": 0, "reason": "insufficient_balance", "balance": balance}
 
-        await db.execute(
-            "UPDATE loyalty_profiles SET points = points - ? WHERE user_id = ?",
-            (points, user_id),
-        )
-        await db.execute(
-            """
-            INSERT INTO loyalty_ledger (booking_id, user_id, delta_points, reason, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (booking_id, user_id, -points, "redeem_booking", now_iso),
-        )
-        await db.commit()
-        return {"redeemed": True, "points": points, "balance_after": balance - points}
+    async with aiosqlite.connect(db_path, timeout=30.0, isolation_level=None) as db:
+        await db.execute("PRAGMA busy_timeout=10000;")
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cur = await db.execute(
+                "SELECT id, delta_points FROM loyalty_ledger WHERE idempotency_key = ?",
+                (idem_key,),
+            )
+            existing = await cur.fetchone()
+            if existing:
+                cur_bal = await db.execute(
+                    "SELECT points FROM loyalty_profiles WHERE user_id = ?",
+                    (user_id,),
+                )
+                bal_row = await cur_bal.fetchone()
+                balance = int(bal_row[0]) if bal_row else 0
+                await db.execute("COMMIT")
+                return {
+                    "redeemed": False,
+                    "points": abs(int(existing[1])),
+                    "reason": "already_redeemed",
+                    "balance_after": balance,
+                }
+
+            cur = await db.execute(
+                "SELECT points FROM loyalty_profiles WHERE user_id = ?",
+                (user_id,),
+            )
+            row = await cur.fetchone()
+            balance = int(row[0]) if row else 0
+            points = min(points, balance)
+            if points <= 0:
+                await db.execute("ROLLBACK")
+                return {
+                    "redeemed": False,
+                    "points": 0,
+                    "reason": "insufficient_balance",
+                    "balance": balance,
+                }
+
+            upd = await db.execute(
+                """
+                UPDATE loyalty_profiles
+                SET points = points - ?
+                WHERE user_id = ? AND points >= ?
+                """,
+                (points, user_id, points),
+            )
+            if upd.rowcount != 1:
+                await db.execute("ROLLBACK")
+                return {
+                    "redeemed": False,
+                    "points": 0,
+                    "reason": "insufficient_balance",
+                    "balance": balance,
+                }
+
+            await db.execute(
+                """
+                INSERT INTO loyalty_ledger
+                    (booking_id, user_id, delta_points, reason, idempotency_key, created_at)
+                VALUES (?, ?, ?, 'redeem_booking', ?, ?)
+                """,
+                (booking_id, user_id, -points, idem_key, now_iso),
+            )
+            await db.execute("COMMIT")
+            return {
+                "redeemed": True,
+                "points": points,
+                "balance_after": balance - points,
+            }
+        except sqlite3.IntegrityError:
+            await db.execute("ROLLBACK")
+            return {"redeemed": False, "points": 0, "reason": "already_redeemed"}
+        except Exception:
+            await db.execute("ROLLBACK")
+            raise
+
