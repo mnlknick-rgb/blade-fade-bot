@@ -1027,6 +1027,20 @@ async def cb_set_attendance(callback: CallbackQuery) -> None:
         except Exception as err:
             logging.getLogger("loyalty").warning("Loyalty accrue error: %s", err)
 
+        if status_val == "arrived" and callback.message:
+            try:
+                user_id = int(booking_row["user_id"])
+                price = _parse_service_price(booking_row["service"])
+                profile = await get_loyalty_profile(DB_PATH, user_id)
+                points = int(profile.get("points", 0))
+                if points > 0 and price > 0:
+                    await callback.message.answer(
+                        f"Запись #{booking_id} ({price}): у клиента {points} баллов. Списать при закрытии?",
+                        reply_markup=redeem_kb(booking_id),
+                    )
+            except Exception as err:
+                logging.getLogger("loyalty").warning("Loyalty redeem prompt error: %s", err)
+
     if callback.message:
         try:
             label = ATTENDANCE_LABELS.get(status_val, status_val)
@@ -1044,6 +1058,108 @@ async def cb_set_attendance(callback: CallbackQuery) -> None:
     except Exception:
         pass
 
+
+
+def redeem_kb(booking_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Списать макс. (30%)", callback_data=f"redeem:{booking_id}:max30"),
+                InlineKeyboardButton(text="Списать 100", callback_data=f"redeem:{booking_id}:100"),
+            ],
+            [
+                InlineKeyboardButton(text="Без списания", callback_data=f"redeem:{booking_id}:skip"),
+            ],
+        ]
+    )
+
+
+@dp.callback_query(F.data.startswith("redeem:"))
+async def cb_redeem_booking(callback: CallbackQuery) -> None:
+    chat_id = callback.message.chat.id if callback.message else 0
+    if not callback.from_user or not is_admin(callback.from_user.id, chat_id):
+        try:
+            await callback.answer(UI_MESSAGES["no_rights"], show_alert=True)
+        except Exception:
+            pass
+        return
+
+    parts = (callback.data or "").split(":")
+    if len(parts) != 3:
+        return
+    _, booking_id_raw, mode = parts
+    try:
+        booking_id = int(booking_id_raw)
+    except ValueError:
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT user_id, service FROM bookings WHERE id = ?",
+            (booking_id,),
+        )
+        row = await cur.fetchone()
+    if not row:
+        try:
+            await callback.answer(UI_MESSAGES["not_found"], show_alert=True)
+        except Exception:
+            pass
+        return
+
+    user_id = int(row["user_id"])
+    service_price = _parse_service_price(row["service"])
+
+    if mode == "skip":
+        if callback.message:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            await callback.message.answer(f"Запись #{booking_id}: списание баллов пропущено.")
+        try:
+            await callback.answer("Без списания")
+        except Exception:
+            pass
+        return
+
+    profile = await get_loyalty_profile(DB_PATH, user_id)
+    available = int(profile.get("points", 0))
+    max_by_pct = int(service_price * 0.30)
+    requested = min(available, max_by_pct) if mode == "max30" else 100
+
+    res = await redeem_for_booking(
+        DB_PATH,
+        user_id=user_id,
+        booking_id=booking_id,
+        service_price=service_price,
+        requested_points=requested,
+        max_pct=30,
+    )
+
+    if res.get("redeemed"):
+        spent = int(res.get("points_redeemed", res.get("redeemed_points", requested)))
+        new_balance = int(res.get("balance", max(0, available - spent)))
+        final_price = max(0, service_price - spent)
+        msg = (
+            f"Запись #{booking_id}: списано {spent} баллов.\n"
+            f"Новый баланс: {new_balance} | К оплате: {final_price}"
+        )
+    elif res.get("reason") == "already_redeemed":
+        msg = f"Запись #{booking_id}: баллы уже были списаны ранее."
+    else:
+        msg = f"Запись #{booking_id}: не удалось списать ({res.get('reason', 'check_balance')})."
+
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer(msg)
+    try:
+        await callback.answer("Готово")
+    except Exception:
+        pass
 
 @dp.callback_query(F.data == "menu:home")
 async def cb_home(callback: CallbackQuery, state: FSMContext) -> None:
